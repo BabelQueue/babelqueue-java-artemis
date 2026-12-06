@@ -119,6 +119,44 @@ class ArtemisIntegrationTest {
             "third delivery must report a delivery count of at least 3: " + deliveryCounts);
     }
 
+    /** ADR-0044: with no DLQ, the third failure is acknowledged and dropped with one warning; nothing is redelivered. */
+    @Test
+    void exhaustedWithNoDlqIsDroppedWithOneWarningAndNotRedelivered() throws Exception {
+        String queue = "bq.it.nodlq." + UUID.randomUUID().toString().substring(0, 8);
+        List<String> warnings = new ArrayList<>();
+        AtomicInteger calls = new AtomicInteger();
+
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(false, Session.CLIENT_ACKNOWLEDGE);
+            MessageConsumer consumer = session.createConsumer(session.createQueue(queue));
+            ArtemisConsumer worker = ArtemisConsumer.builder(consumer, session)
+                .maxTries(3)
+                .receiveTimeout(500)
+                .warnSink(warnings::add)
+                .handler(URN, (envelope, message) -> {
+                    calls.incrementAndGet();
+                    throw new IllegalStateException("boom");
+                })
+                .build();
+
+            Session producerSession = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+            ArtemisPublisher.create(producerSession, producerSession.createProducer(producerSession.createQueue(queue)))
+                .publish(URN, Map.of("order_id", 7), "trace-it-nodlq");
+
+            long stop = System.nanoTime() + DEADLINE.toNanos();
+            while (calls.get() < 3 && System.nanoTime() < stop) {
+                worker.poll();
+            }
+            assertEquals(3, calls.get(), "handler must run once per attempt up to maxTries");
+            for (int i = 0; i < 3; i++) {
+                assertEquals(0, worker.poll(), "the dropped message must not be redelivered");
+            }
+        }
+        assertEquals(1, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).contains("reason=exhausted") && warnings.get(0).contains("trace_id=trace-it-nodlq")
+            && warnings.get(0).contains("queue=" + queue) && warnings.get(0).contains("attempts=3"), warnings.get(0));
+    }
+
     @Test
     void schemaVersionGateRejectionForwardsRawBodyToDlq() throws Exception {
         String queue = "bq.it.gate." + UUID.randomUUID().toString().substring(0, 8);
