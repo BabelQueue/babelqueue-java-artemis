@@ -9,6 +9,30 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-05
+
+Requires `babelqueue-core` 1.17.0 (was 1.15.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
+### Changed
+
+- **A terminal drop with no DLQ is no longer silent (ADR-0044).** With no dead-letter queue configured
+  (`deadLetterQueue(...)` not called) the consumer acknowledged and dropped an exhausted handler failure and the
+  `dead_letter` unknown-URN strategy without a trace, and logged a poison or version-gated message in its own free-form
+  wording. Each now writes exactly one warning through `System.Logger` (logger
+  `com.babelqueue.artemis.ArtemisConsumer`, level `WARNING`) in one shape:
+  `Terminal drop: reason=exhausted meta_id=... trace_id=... queue=orders attempts=3`, with `reason` `exhausted` or
+  `dead_letter_disabled` (the `dead_letter` strategy, a poison or a version-gated message, none of which write while the
+  DLQ is off). `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts` is left out when unknown, and
+  the warning is written only after the acknowledgement succeeded. `delete`, a retry below `maxTries` and the broker's
+  own redelivery limit and DLA (an unmapped URN under `fail`) do not warn. A failing log handler never reaches the
+  settle path. The free-form `BabelQueue Artemis: dropped a ... message` lines are replaced by this record.
+- **A version-gated message's drop log no longer decodes the body.** `trace_id` is the `JMSCorrelationID` and `meta_id` is
+  empty (no contract property carries it), so the §7.7 gate stays "never decoded". A poison body still reads its ids
+  from the body, which is not an envelope anyway.
+- **A handler's exception message cannot stop the DLQ write.** An unpaired surrogate in the message (or in a poison
+  cause) is replaced by U+FFFD before the record is built: `babelqueue-core` 1.17+ refuses to encode it with a
+  `BabelQueueException`, which `settle` treats as a failed write (recover, redeliver, fail again, without end).
+
 ## [1.2.0] - 2026-11-03
 
 ### Added

@@ -61,6 +61,17 @@ import java.util.function.BooleanSupplier;
  * {@code dead_letter}, poison body, raw version-gated body). It is not called when the write fails, when no DLQ is
  * configured, or for a broker-side dead-letter; an observer failure never changes the settle outcome.
  *
+ * <p><b>Terminal drop (ADR-0044).</b> When no dead-letter queue is configured, a message this consumer would have
+ * dead-lettered is acknowledged and dropped, and every such drop writes exactly one warning through
+ * {@link System.Logger} (logger name {@code com.babelqueue.artemis.ArtemisConsumer}, level {@code WARNING}):
+ * {@code Terminal drop: reason=<reason> meta_id=<meta.id> trace_id=<trace_id> queue=<consumed queue> [attempts=<n>]}.
+ * The {@code reason} is {@code exhausted} (a failing handler reached max-tries) or {@code dead_letter_disabled} (the
+ * {@code dead_letter} strategy, a poison body or a version-gated message, none of which can be written while the DLQ is
+ * off). {@code meta_id} and {@code trace_id} are empty when the body is not an envelope; {@code attempts} is left out
+ * when unknown. The warning is written only after the acknowledgement succeeded. An explicit {@code delete}, a retry
+ * below max-tries and the broker's own redelivery limit and DLA (an unmapped URN under {@code fail}) are not terminal
+ * drops and do not warn.
+ *
  * <p>Process one message per {@link #poll()} so the per-message {@code acknowledge()} and
  * {@code recover()} stay correct under the session-wide ack model. Not thread-safe — a JMS
  * session is single-threaded; run one per thread.
@@ -88,6 +99,7 @@ public final class ArtemisConsumer {
     private final ErrorHandler onError;
     private final long receiveTimeoutMillis;
     private final DeadLetterObserver deadLetterObserver;
+    private final java.util.function.Consumer<String> warnSink;
 
     private ArtemisConsumer(Builder builder) {
         this.consumer = builder.consumer;
@@ -100,6 +112,7 @@ public final class ArtemisConsumer {
         this.onError = builder.onError;
         this.receiveTimeoutMillis = builder.receiveTimeoutMillis;
         this.deadLetterObserver = builder.deadLetterObserver;
+        this.warnSink = builder.warnSink != null ? builder.warnSink : message -> LOGGER.log(System.Logger.Level.WARNING, message);
     }
 
     public static Builder builder(MessageConsumer consumer, Session session) {
@@ -141,10 +154,9 @@ public final class ArtemisConsumer {
                 return;
             }
             if (!deadLetterEnabled()) {
-                LOGGER.log(System.Logger.Level.WARNING,
-                    "BabelQueue Artemis: dropped a version-gated message (no dead-letter queue configured): {0}",
-                    rejected.getMessage());
+                // a version-gated message with dead-lettering off: acknowledged and dropped, logged (ADR-0044)
                 message.acknowledge();
+                warnGatedDrop(message);
                 report(rejected, null, message);
                 return;
             }
@@ -206,10 +218,10 @@ public final class ArtemisConsumer {
             return;
         }
         if (!deadLetterEnabled()) {
-            LOGGER.log(System.Logger.Level.WARNING,
-                "BabelQueue Artemis: dropped a poison message (no dead-letter queue configured): {0}",
-                cause.getMessage());
+            // a poison body with dead-lettering off: acknowledged and dropped, logged (ADR-0044)
             message.acknowledge();
+            warnTerminalDrop("dead_letter_disabled", null, message,
+                Math.max(JmsMessages.deliveryCount(message) - 1, 0));
             return;
         }
         settle(message, envelope, () -> deadLetterPoison(message, cause), "dead-letter a poison message");
@@ -229,6 +241,12 @@ public final class ArtemisConsumer {
         switch (unknownUrn) {
             case UnknownUrnStrategy.DELETE -> message.acknowledge();
             case UnknownUrnStrategy.DEAD_LETTER -> {
+                if (!deadLetterEnabled()) {
+                    // nothing can be written while the DLQ is off: acknowledged and dropped, logged (ADR-0044)
+                    message.acknowledge();
+                    warnTerminalDrop("dead_letter_disabled", envelope, message, envelope.attempts());
+                    return;
+                }
                 settle(message, envelope, () -> deadLetter(envelope, message, "unknown_urn", null),
                     "dead-letter a message with an unmapped URN");
             }
@@ -249,7 +267,9 @@ public final class ArtemisConsumer {
             settle(message, envelope, () -> deadLetter(envelope, message, "failed", error),
                 "dead-letter a failed message");
         } else {
-            message.acknowledge(); // terminal, no DLQ → degrade to drop
+            // terminal, no DLQ → degrade to drop, a terminal drop that is never silent (ADR-0044)
+            message.acknowledge();
+            warnTerminalDrop("exhausted", envelope, message, envelope.attempts() + 1);
         }
     }
 
@@ -271,6 +291,52 @@ public final class ArtemisConsumer {
         message.acknowledge();
     }
 
+    /**
+     * The terminal-drop warning (ADR-0044 decision 2): exactly one record, as {@code key=value} pairs. The ids come from
+     * {@code envelope} when there is one, otherwise they are empty; {@code attempts < 0} leaves the field out. A failing
+     * sink must never reach the settle path, so it is swallowed (the message is already acknowledged).
+     */
+    private void warnTerminalDrop(String reason, Envelope envelope, Message message, int attempts) {
+        Envelope ids = envelope != null ? envelope : leniently(message);
+        String metaId = ids != null && ids.meta() != null && ids.meta().id() != null ? ids.meta().id() : "";
+        String traceId = ids != null && ids.traceId() != null ? ids.traceId() : "";
+        writeTerminalDrop(reason, metaId, traceId, message, attempts);
+    }
+
+    /**
+     * The terminal drop of a version-gated message: the body is never decoded (§7.7), not even for the log, so
+     * {@code meta_id} is empty (no contract property carries it) and {@code trace_id} is the {@code JMSCorrelationID}.
+     */
+    private void warnGatedDrop(Message message) {
+        String traceId;
+        try {
+            traceId = message.getJMSCorrelationID();
+        } catch (JMSException unreadable) {
+            traceId = null;
+        }
+        writeTerminalDrop("dead_letter_disabled", "", traceId == null ? "" : traceId, message, -1);
+    }
+
+    private void writeTerminalDrop(String reason, String metaId, String traceId, Message message, int attempts) {
+        String line = "Terminal drop: reason=" + reason + " meta_id=" + metaId + " trace_id=" + traceId
+            + " queue=" + consumedQueue(message) + (attempts >= 0 ? " attempts=" + attempts : "");
+        try {
+            warnSink.accept(line);
+        } catch (RuntimeException ignored) { // NOPMD - a failing log sink must never reach the settle path
+            // the message is already acknowledged; nothing to undo
+        }
+    }
+
+    /** The body decoded for the log's ids only (a version-gated or poison body is never decoded for routing); null on failure. */
+    private static Envelope leniently(Message message) {
+        try {
+            String text = JmsMessages.strictUtf8(JmsMessages.bodyBytes(message));
+            return text == null ? null : EnvelopeCodec.decode(text, warning -> { });
+        } catch (JMSException | RuntimeException | StackOverflowError notAnEnvelope) {
+            return null;
+        }
+    }
+
     /** A DLQ write that may fail with a JMS or runtime exception. */
     @FunctionalInterface
     private interface DlqWrite {
@@ -283,7 +349,7 @@ public final class ArtemisConsumer {
         }
         Envelope annotated = DeadLetters.annotate(
             envelope, reason, originalQueue(envelope), envelope.attempts(),
-            error == null ? null : error.getMessage(),
+            error == null ? null : safeText(error.getMessage()),
             error == null ? null : error.getClass().getName());
         dlqProducer.send(session.createQueue(dlqQueue), JmsMessages.project(session, annotated));
         notifyDeadLetter(() -> sourceQueue(envelope, message), reason);
@@ -307,7 +373,39 @@ public final class ArtemisConsumer {
      * {@code poison_dlq} case reaches it through {@link #poll()}, invalid UTF-8 as a {@code BytesMessage}).
      */
     static String poisonRecord(byte[] body, String originalQueue, int attempts, Throwable cause) {
-        return PoisonRecord.build(body, originalQueue, attempts, cause.getMessage(), cause.getClass().getName());
+        return PoisonRecord.build(body, originalQueue, attempts, safeText(cause.getMessage()), cause.getClass().getName());
+    }
+
+    /**
+     * {@code text} with every unpaired surrogate replaced by U+FFFD. A handler's exception message goes into the DLQ record
+     * and has no say in whether it can be written: the core encoder (1.17+) refuses an unpaired surrogate with a
+     * {@link BabelQueueException}, which {@code settle} would treat as a failed write (recover, redeliver, fail again,
+     * without end); older cores wrote {@code ?}. A well-formed message is returned unchanged.
+     */
+    static String safeText(String text) {
+        if (text == null) {
+            return null;
+        }
+        StringBuilder out = null;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            boolean paired = Character.isHighSurrogate(c) && i + 1 < text.length()
+                && Character.isLowSurrogate(text.charAt(i + 1));
+            if (paired) {
+                if (out != null) {
+                    out.append(c).append(text.charAt(i + 1));
+                }
+                i++;
+            } else if (Character.isSurrogate(c)) {
+                if (out == null) {
+                    out = new StringBuilder(text.length()).append(text, 0, i);
+                }
+                out.append('\uFFFD');
+            } else if (out != null) {
+                out.append(c);
+            }
+        }
+        return out == null ? text : out.toString();
     }
 
     /** The consumed queue's name: the message's JMS destination, else the DLQ name without its {@code .dlq} suffix. */
@@ -399,6 +497,7 @@ public final class ArtemisConsumer {
         private ErrorHandler onError;
         private long receiveTimeoutMillis = 1000;
         private DeadLetterObserver deadLetterObserver;
+        private java.util.function.Consumer<String> warnSink;
 
         private Builder(MessageConsumer consumer, Session session) {
             this.consumer = Objects.requireNonNull(consumer, "consumer");
@@ -450,6 +549,12 @@ public final class ArtemisConsumer {
          */
         public Builder deadLetterObserver(DeadLetterObserver deadLetterObserver) {
             this.deadLetterObserver = deadLetterObserver;
+            return this;
+        }
+
+        /** Test seam: where the terminal-drop warning goes (default {@link System.Logger} at {@code WARNING}). */
+        Builder warnSink(java.util.function.Consumer<String> sink) {
+            this.warnSink = sink;
             return this;
         }
 
