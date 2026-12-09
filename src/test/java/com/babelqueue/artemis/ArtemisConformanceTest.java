@@ -252,9 +252,8 @@ class ArtemisConformanceTest {
         builder.build().poll();
 
         assertEquals(0, handled[0], label);
-        // "off" means no DLQ writer exists in this consumer: outcome_no_writer applies.
-        String outcome = !deadLetter && expect.has("outcome_no_writer")
-            ? expect.getString("outcome_no_writer") : expect.getString("outcome");
+        // "off" means nothing is written: the row's `outcome` is the expected result for both settings.
+        String outcome = expect.getString("outcome");
         switch (outcome) {
             case "dlq_raw" -> {
                 verify(dlqProducer, times(1)).send(any(Queue.class), any(jakarta.jms.Message.class));
