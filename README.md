@@ -1,5 +1,7 @@
 # BabelQueue — Apache ActiveMQ Artemis (Java)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 `com.babelqueue:babelqueue-artemis` — an Apache ActiveMQ Artemis transport for
 [BabelQueue](https://babelqueue.com), built on **JMS** (Jakarta Messaging 3.x) and the
 framework-agnostic [`babelqueue-core`](https://github.com/BabelQueue/babelqueue-java).
@@ -32,7 +34,7 @@ them instead of re-implementing them (the envelope stays `schema_version: 1`):
 <dependency>
   <groupId>com.babelqueue</groupId>
   <artifactId>babelqueue-artemis</artifactId>
-  <version>1.2.0</version>
+  <version>1.3.1</version>
 </dependency>
 ```
 
